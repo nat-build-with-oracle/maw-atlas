@@ -28,6 +28,7 @@ maw atlas download my server --out --extract --safe-names
 #   --safe-names: names a shell takes unquoted — Thai kept; emoji, &, ｜, ∕, spaces → "-"   (--ascii: a-z 0-9 . _ - only)
 maw atlas embed <guild folder|guildId|guild name>... [--lance=DIR [--no-guild-tables]] [--room=<channelId>]... [--full]
 maw atlas knn --lance=DIR [--port=8091] [--url=URL --model=M]
+maw atlas db setup|search|context|status   query a discord-pb server (exact words or --meaning)
 #   messages → LanceDB for meaning search; see "Search a server by meaning" below
 # download writes rows to the server's own DB: .maw/atlas-route/guilds/<guildId>-<slug>.sqlite (ATLAS_ROUTE_DB overrides)
 maw atlas channel create <guildId> <name> [--type=N] [--parent=<categoryId>]
@@ -102,6 +103,11 @@ maw atlas embed my server --lance=~/atlas-all     # again: only new or edited me
 maw atlas embed <folder> --room=<channelId> --full        # re-embed one room
 maw atlas embed <folder>... --lance=DIR --no-guild-tables # only DIR is written; download folders stay read-only
 maw atlas knn --lance=DIR                                 # 127.0.0.1:8091 POST /knn {q,k,guild_ids} -> message ids + scores
+maw atlas db setup --endpoint=https://<host>:8443 --email=<reader> --pass=<pass entry>   # once; password stays in pass
+maw atlas db search ราคาเบียร์ --guild=<name>               # exact words (Thai works), newest first by rank
+maw atlas db search "how do we clean the fermenter" --meaning --since=2026-10-01
+maw atlas db context <messageId>                          # the conversation around a hit
+maw atlas db status                                       # messages / text / vectors per guild
 ```
 
 - **Text** = the message plus its embeds' title/description/fields, cut at 6000 characters. Messages with no
