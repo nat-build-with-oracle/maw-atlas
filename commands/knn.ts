@@ -2,7 +2,7 @@
  * maw atlas knn --lance=DIR [--port=8091] — meaning search over an `embed --lance=DIR` table.
  *
  * A loopback-only HTTP server (scripts/atlas-lance.py knn): POST /knn {q, k, guild_ids?, channel_ids?,
- * since?, until?} → {model, dim, took_ms, hits: [{message_id, guild_id, channel_id, thread_id, ts, score}]},
+ * author_ids?, since?, until?} → {model, dim, took_ms, hits: [{message_id, guild_id, channel_id, thread_id, ts, score}]},
  * GET /stats → rows per guild. Exact cosine search, no ANN index. It has NO auth, so it refuses any
  * non-loopback --host: put it behind something that has auth (discord-pb's PocketBase routes do).
  * It refuses to start when the table was embedded with another model than --model: query vectors

@@ -29,7 +29,7 @@ download folders stay read-only. Incremental the same way (text_sha read from th
 rows of messages that left the source are removed.
 
 knn serves meaning search over a --lance DIR table on loopback only (stdlib http, no auth: put it
-behind something that has auth). POST /knn {"q": text, "k": 20, "guild_ids": [...], "channel_ids": [...],
+behind something that has auth). POST /knn {"q": text, "k": 20, "guild_ids": [...], "channel_ids": [...], "author_ids": [...],
 "since": iso, "until": iso} → {"model", "dim", "hits": [{"message_id", "guild_id", "channel_id", "ts",
 "score"}]}; GET /stats → rows per guild. Exact search (no ANN index). It refuses to start when the
 table was embedded with another model than --model. Query text is never logged.
@@ -394,13 +394,14 @@ def table_models(tbl):
 
 
 def knn_search(tbl, embed, body):
-    """body: {q, k, guild_ids?, channel_ids?, since?, until?} → list of hits, best first."""
+    """body: {q, k, guild_ids?, channel_ids?, author_ids?, since?, until?} → list of hits, best first.
+    channel_ids match the room (a thread's message carries its parent room's channel_id)."""
     q = str(body.get("q") or "").strip()
     if not q:
         raise ValueError("q is empty")
     k = max(1, min(int(body.get("k") or 20), 500))
     where = []
-    for key, col in (("guild_ids", "guild_id"), ("channel_ids", "channel_id")):
+    for key, col in (("guild_ids", "guild_id"), ("channel_ids", "channel_id"), ("author_ids", "author_id")):
         ids = body.get(key) or []
         if isinstance(ids, str):
             ids = [ids]
@@ -721,6 +722,7 @@ def cmd_self_test():
         ok(hits[0]["message_id"] == "4001" and hits[0]["score"] > 0.99, "knn: a message's own text is the top hit")
         hits = knn_search(t, e8, {"q": "delta one", "k": 5, "guild_ids": ["333"]})
         ok({h["guild_id"] for h in hits} == {"333"}, "knn: guild_ids filter")
+        ok(knn_search(t, e8, {"q": "delta one", "author_ids": ["999"]}) == [], "knn: author_ids filter (no such author)")
         bad = None
         try:
             knn_search(t, e8, {"q": "x", "guild_ids": ["1 OR 1=1"]})
