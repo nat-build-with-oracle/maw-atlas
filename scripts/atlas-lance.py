@@ -31,7 +31,7 @@ rows of messages that left the source are removed.
 knn serves meaning search over a --lance DIR table on loopback only (stdlib http, no auth: put it
 behind something that has auth). POST /knn {"q": text, "k": 20, "guild_ids": [...], "channel_ids": [...], "author_ids": [...],
 "since": iso, "until": iso} → {"model", "dim", "hits": [{"message_id", "guild_id", "channel_id", "ts",
-"score"}]}; GET /stats → rows per guild. Exact search (no ANN index). It refuses to start when the
+"score"}]}. guild_ids and channel_ids form one scope, a union; author_ids and dates narrow it; GET /stats → rows per guild. Exact search (no ANN index). It refuses to start when the
 table was embedded with another model than --model. Query text is never logged.
 
 --full re-embeds everything (all rooms: the guild table is rebuilt; with --room: those rooms).
@@ -401,14 +401,22 @@ def knn_search(tbl, embed, body):
         raise ValueError("q is empty")
     k = max(1, min(int(body.get("k") or 20), 500))
     where = []
-    for key, col in (("guild_ids", "guild_id"), ("channel_ids", "channel_id"), ("author_ids", "author_id")):
+    def id_list(key, col):
         ids = body.get(key) or []
         if isinstance(ids, str):
             ids = [ids]
-        if ids:
-            if not all(DIGITS.match(str(i)) for i in ids):
-                raise ValueError(f"{key} must be snowflakes")
-            where.append(f"{col} IN (" + ",".join(f"'{i}'" for i in ids) + ")")
+        if not ids:
+            return None
+        if not all(DIGITS.match(str(i)) for i in ids):
+            raise ValueError(f"{key} must be snowflakes")
+        return f"{col} IN (" + ",".join(f"'{i}'" for i in ids) + ")"
+    # guild_ids and channel_ids are one scope, a union ("these servers, plus these rooms"); authors narrow it
+    scope = [x for x in (id_list("guild_ids", "guild_id"), id_list("channel_ids", "channel_id")) if x]
+    if scope:
+        where.append("(" + " OR ".join(scope) + ")")
+    a = id_list("author_ids", "author_id")
+    if a:
+        where.append(a)
     for key, op in (("since", ">="), ("until", "<")):
         v = body.get(key)
         if v:
@@ -723,6 +731,8 @@ def cmd_self_test():
         hits = knn_search(t, e8, {"q": "delta one", "k": 5, "guild_ids": ["333"]})
         ok({h["guild_id"] for h in hits} == {"333"}, "knn: guild_ids filter")
         ok(knn_search(t, e8, {"q": "delta one", "author_ids": ["999"]}) == [], "knn: author_ids filter (no such author)")
+        u = knn_search(t, e8, {"q": "delta one", "k": 5, "guild_ids": ["444"], "channel_ids": ["10"]})
+        ok({h["message_id"] for h in u} == {"4001", "3001"}, "knn: guild_ids + channel_ids is a union (guild 444, plus room 10 of 333)")
         bad = None
         try:
             knn_search(t, e8, {"q": "x", "guild_ids": ["1 OR 1=1"]})
