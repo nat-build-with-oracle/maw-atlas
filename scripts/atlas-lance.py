@@ -4,6 +4,8 @@
 usage:
   atlas-lance.py embed <guild-folder>... [--lance DIR] [--room ID]... [--full]
                        [--model M] [--url URL] [--batch N]
+  atlas-lance.py embed <guild-folder>... --lance DIR --no-guild-tables [...]
+  atlas-lance.py knn --lance DIR [--host 127.0.0.1] [--port 8091] [--model M] [--url URL]
   atlas-lance.py self-test
 
 A guild folder is what `maw atlas download <guild> --out` writes: server.sqlite (every message,
@@ -21,6 +23,16 @@ Incremental by default: a row whose text and model are unchanged (text_sha) is n
 so re-running after a new download only embeds new or edited messages. Rows are committed every
 4096 embeddings, so an interrupted run keeps its progress. Room and cross-guild tables are rebuilt
 from the guild table (no second embedding) whenever their message_id+text_sha fingerprint differs.
+
+--no-guild-tables writes ONLY the --lance DIR table: no <guild-folder>/lance, no room tables, so the
+download folders stay read-only. Incremental the same way (text_sha read from the DIR table, per guild);
+rows of messages that left the source are removed.
+
+knn serves meaning search over a --lance DIR table on loopback only (stdlib http, no auth: put it
+behind something that has auth). POST /knn {"q": text, "k": 20, "guild_ids": [...], "channel_ids": [...],
+"since": iso, "until": iso} → {"model", "dim", "hits": [{"message_id", "guild_id", "channel_id", "ts",
+"score"}]}; GET /stats → rows per guild. Exact search (no ANN index). It refuses to start when the
+table was embedded with another model than --model. Query text is never logged.
 
 --full re-embeds everything (all rooms: the guild table is rebuilt; with --room: those rooms).
 --room ID limits the run to those rooms. Vectors come from an Ollama-compatible /api/embed server:
@@ -310,14 +322,190 @@ def update_cross(cross_dir, gid, tbl, lancedb, touched):
     return f"{data.num_rows} rows refreshed"
 
 
+def embed_into_cross(g, args, embed, lancedb, pa):
+    """--no-guild-tables: embed one guild straight into the --lance DIR table (all guilds, one table)."""
+    gid = str(g["id"])
+    if not DIGITS.match(gid):
+        raise SystemExit(f"unexpected guild id {gid!r}")
+    cross = Path(args["lance"])
+    db, tbl = open_table(lancedb, cross)
+    if tbl is not None and read_cols(tbl, ["message_id", "text_sha"]) is None:
+        raise SystemExit(f"{cross}: not a maw atlas table (no text_sha) — give an empty or maw atlas --lance DIR")
+    have = {}
+    if tbl is not None:
+        mine = rows_where(tbl, f"guild_id = '{gid}'").select(["message_id", "text_sha"])
+        have = dict(zip(mine["message_id"].to_pylist(), mine["text_sha"].to_pylist()))
+    for r in g["rows"]:
+        r["guild_id"] = r["guild_id"] or gid
+    todo = g["rows"] if args["full"] else [r for r in g["rows"] if have.get(r["message_id"]) != r["text_sha"]]
+    unchanged = len(g["rows"]) - len(todo)
+    old_dim = vector_dim(tbl) if tbl is not None else None
+
+    t0, last, done, buf = time.time(), time.time(), 0, []
+
+    def commit():
+        nonlocal tbl, buf
+        if not buf:
+            return
+        data = pa.Table.from_pylist(buf, schema=schema(pa, len(buf[0]["vector"])))
+        if tbl is None:
+            tbl = db.create_table(TABLE, data=data, schema=data.schema)
+        else:
+            tbl.merge_insert("message_id").when_matched_update_all().when_not_matched_insert_all().execute(data)
+        buf = []
+
+    b = args["batch"]
+    for i in range(0, len(todo), b):
+        chunk = todo[i:i + b]
+        vecs = embed([r["text"] for r in chunk])
+        if old_dim and len(vecs[0]) != old_dim:
+            raise SystemExit(f"{cross} holds {old_dim}-d vectors, {args['model']} gives {len(vecs[0])}-d — "
+                             f"one table holds one model: use a new --lance DIR for the new model")
+        buf.extend({**r, "vector": v} for r, v in zip(chunk, vecs))
+        done += len(chunk)
+        if len(buf) >= COMMIT_EVERY:
+            commit()
+        if time.time() - last >= 5 and done < len(todo):
+            last = time.time()
+            say(f"  embedded {done}/{len(todo)} · {done / (last - t0):.1f} texts/s")
+    commit()
+
+    gone = sorted(set(have) - {r["message_id"] for r in g["rows"]})
+    for i in range(0, len(gone), 500):
+        ids = [m for m in gone[i:i + 500] if DIGITS.match(m)]
+        if ids and tbl is not None:
+            tbl.delete("message_id IN (" + ",".join(f"'{m}'" for m in ids) + ")")
+    dt = time.time() - t0
+    rate = f" = {done / dt:.1f} texts/s" if done and dt > 0 else ""
+    rows = len(rows_where(tbl, f"guild_id = '{gid}'")) if tbl is not None else 0
+    say(f"{g['name']}: {g['total']} messages, {len(g['rows'])} with text, {done} embedded in {dt:.1f} s{rate}"
+        f" ({args['model']} @ {args['url']}), {unchanged} unchanged, {len(gone)} removed, {g['skipped']} without text")
+    say(f"  lance: {cross} table {TABLE} guild rows={rows}")
+
+
+# ── knn: meaning search over a --lance DIR table, loopback only ─────────────
+
+ISO = re.compile(r"^\d{4}-\d{2}-\d{2}[0-9T:.+\- Z]*$")
+
+
+def table_models(tbl):
+    cols = read_cols(tbl, ["model"])
+    return set(cols["model"]) if cols else set()
+
+
+def knn_search(tbl, embed, body):
+    """body: {q, k, guild_ids?, channel_ids?, since?, until?} → list of hits, best first."""
+    q = str(body.get("q") or "").strip()
+    if not q:
+        raise ValueError("q is empty")
+    k = max(1, min(int(body.get("k") or 20), 500))
+    where = []
+    for key, col in (("guild_ids", "guild_id"), ("channel_ids", "channel_id")):
+        ids = body.get(key) or []
+        if isinstance(ids, str):
+            ids = [ids]
+        if ids:
+            if not all(DIGITS.match(str(i)) for i in ids):
+                raise ValueError(f"{key} must be snowflakes")
+            where.append(f"{col} IN (" + ",".join(f"'{i}'" for i in ids) + ")")
+    for key, op in (("since", ">="), ("until", "<")):
+        v = body.get(key)
+        if v:
+            if not ISO.match(str(v)):
+                raise ValueError(f"{key} must be an ISO date")
+            where.append(f"ts {op} '{v}'")
+    vec = embed([q])[0]
+    s = tbl.search(vec)
+    try:
+        s = s.distance_type("cosine")
+    except AttributeError:
+        s = s.metric("cosine")
+    if where:
+        s = s.where(" AND ".join(where), prefilter=True)
+    rows = s.select(["message_id", "guild_id", "channel_id", "thread_id", "ts"]).limit(k).to_list()
+    return [dict(message_id=r["message_id"], guild_id=r["guild_id"], channel_id=r["channel_id"],
+                 thread_id=r["thread_id"], ts=r["ts"], score=round(1.0 - float(r["_distance"]), 6)) for r in rows]
+
+
+def knn_stats(tbl):
+    cols = read_cols(tbl, ["guild_id"]) or {"guild_id": []}
+    per = defaultdict(int)
+    for g in cols["guild_id"]:
+        per[g] += 1
+    return dict(rows=len(cols["guild_id"]), guilds=dict(sorted(per.items())), dim=vector_dim(tbl))
+
+
+def cmd_knn(argv):
+    import lancedb
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    args = parse(argv)
+    if not args["lance"]:
+        raise SystemExit("knn needs --lance DIR (a table written by embed --lance)")
+    if args["host"] not in ("127.0.0.1", "::1", "localhost"):
+        raise SystemExit(f"knn serves loopback only (it has no auth); got --host {args['host']}")
+    db, tbl = open_table(lancedb, args["lance"])
+    if tbl is None:
+        raise SystemExit(f"{args['lance']}: no `{TABLE}` table — run embed --lance {args['lance']} first")
+    models = table_models(tbl)
+    if models != {args["model"]}:
+        raise SystemExit(f"{args['lance']} was embedded with {sorted(models)}, this server would embed queries "
+                         f"with {args['model']!r} — pass --model {sorted(models)[0] if models else '?'} (and its --url)")
+    embed = Embedder(args["url"], args["model"])
+    state = dict(tbl=tbl, dim=vector_dim(tbl))
+
+    def fresh():
+        try:
+            state["tbl"].checkout_latest()
+        except Exception:
+            state["tbl"] = db.open_table(TABLE)
+        return state["tbl"]
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):   # never log query text
+            pass
+
+        def reply(self, code, obj):
+            b = json.dumps(obj, ensure_ascii=False).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def do_GET(self):
+            if self.path == "/stats":
+                return self.reply(200, dict(model=args["model"], **knn_stats(fresh())))
+            self.reply(404, {"error": "GET /stats or POST /knn"})
+
+        def do_POST(self):
+            if self.path != "/knn":
+                return self.reply(404, {"error": "POST /knn"})
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(min(n, 1 << 20)) or b"{}")
+                t0 = time.time()
+                hits = knn_search(fresh(), embed, body)
+                self.reply(200, dict(model=args["model"], dim=state["dim"], took_ms=int((time.time() - t0) * 1000), hits=hits))
+            except (ValueError, TypeError) as e:
+                self.reply(400, {"error": str(e)})
+            except SystemExit as e:   # embed server down
+                self.reply(503, {"error": str(e)})
+
+    srv = ThreadingHTTPServer((args["host"], args["port"]), H)
+    say(f"knn: {args['lance']} rows={tbl.count_rows()} model={args['model']} @ {args['url']} → "
+        f"http://{args['host']}:{args['port']}/knn")
+    srv.serve_forever()
+
+
 # ── cli ─────────────────────────────────────────────────────────────────────
 
 def parse(argv):
-    args = dict(folders=[], rooms=set(), full=False, lance=None, model=DEFAULT_MODEL, url=DEFAULT_URL, batch=64)
+    args = dict(folders=[], rooms=set(), full=False, lance=None, model=DEFAULT_MODEL, url=DEFAULT_URL, batch=64,
+                no_guild=False, host="127.0.0.1", port=8091)
     it = iter(argv)
     for a in it:
         key, _, val = a.partition("=")
-        if key in ("--room", "--lance", "--model", "--url", "--batch") and not val:
+        if key in ("--room", "--lance", "--model", "--url", "--batch", "--host", "--port") and not val:
             val = next(it, "")
         if key == "--room":
             if not DIGITS.match(val):
@@ -331,8 +519,14 @@ def parse(argv):
             args["url"] = val
         elif key == "--batch":
             args["batch"] = max(1, int(val))
+        elif key == "--host":
+            args["host"] = val
+        elif key == "--port":
+            args["port"] = int(val)
         elif key == "--full":
             args["full"] = True
+        elif key == "--no-guild-tables":
+            args["no_guild"] = True
         elif a.startswith("--"):
             raise SystemExit(f"unknown flag {a}")
         else:
@@ -346,12 +540,19 @@ def cmd_embed(argv):
     args = parse(argv)
     if not args["folders"]:
         raise SystemExit(__doc__)
+    if args["no_guild"] and not args["lance"]:
+        raise SystemExit("--no-guild-tables writes only the --lance DIR table — give --lance DIR")
+    if args["no_guild"] and args["rooms"]:
+        raise SystemExit("--no-guild-tables has no room tables — drop --room")
     embed = Embedder(args["url"], args["model"])
     for f in args["folders"]:
         folder = Path(f)
         if not (folder / "server.sqlite").exists():
             raise SystemExit(f"{folder}: no server.sqlite — run `maw atlas download <guild> --out` first")
         g = load_guild(folder, args["model"], args["rooms"])
+        if args["no_guild"]:
+            embed_into_cross(g, args, embed, lancedb, pa)
+            continue
         tbl, touched = embed_guild(folder, g, args, embed, lancedb, pa)
         if args["lance"] and tbl is not None:
             r = update_cross(args["lance"], g["id"], tbl, lancedb, touched)
@@ -479,12 +680,63 @@ def cmd_self_test():
         hit = lancedb.connect(str(a / "channels/chat-20/lance")).open_table(TABLE).search(q).limit(1).to_list()[0]
         ok(hit["message_id"] == "1004", "nearest neighbour of a message's own text is that message")
 
+        # --no-guild-tables: only the --lance DIR table, blob folders untouched
+        c = root / "c"
+        c2 = guild(c, "333", "gamma", [
+            ("3001", "10", None, "gamma one", None),
+            ("3002", "20", "21", "gamma thread", None),
+            ("3003", "10", None, "", None)])
+        d2 = guild(c, "444", "delta", [("4001", "10", None, "delta one", None)])
+        only = root / "only"
+        nb = ["--url", "fake:8", "--model", "m1", "--lance", str(only), "--no-guild-tables"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_embed([str(c2), str(d2)] + nb)
+        ok(not (c2 / "lance").exists() and not (c2 / "channels").exists(), "--no-guild-tables writes nothing in the guild folder")
+        ok(count(only) == 3, "--no-guild-tables: DIR table has 2 + 1 rows")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cmd_embed([str(c2), str(d2)] + nb)
+        ok(out.getvalue().count(" 0 embedded") == 2, "--no-guild-tables re-run embeds 0 for both guilds")
+        db = sqlite3.connect(c2 / "server.sqlite")
+        db.execute("update discord_messages set content = 'gamma edited' where message_id = '3001'")
+        db.execute("delete from discord_messages where message_id = '3002'")
+        db.commit()
+        db.close()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cmd_embed([str(c2)] + nb)
+        ok(" 1 embedded" in out.getvalue() and " 1 removed" in out.getvalue(), "edit → 1 embedded, deleted message → 1 removed")
+        ok(count(only) == 2, "other guild's rows kept, deleted row gone")
+        refused = None
+        try:
+            cmd_embed([str(c2), "--url", "fake:8", "--model", "m1", "--no-guild-tables"])
+        except SystemExit as e:
+            refused = str(e)
+        ok(refused is not None and "--lance" in refused, "--no-guild-tables without --lance is refused")
+
+        # knn over the DIR table: own text first, guild filter, bad filter refused
+        t = lancedb.connect(str(only)).open_table(TABLE)
+        e8 = Embedder("fake:8", "m1")
+        hits = knn_search(t, e8, {"q": "delta one", "k": 2})
+        ok(hits[0]["message_id"] == "4001" and hits[0]["score"] > 0.99, "knn: a message's own text is the top hit")
+        hits = knn_search(t, e8, {"q": "delta one", "k": 5, "guild_ids": ["333"]})
+        ok({h["guild_id"] for h in hits} == {"333"}, "knn: guild_ids filter")
+        bad = None
+        try:
+            knn_search(t, e8, {"q": "x", "guild_ids": ["1 OR 1=1"]})
+        except ValueError as e:
+            bad = str(e)
+        ok(bad is not None, "knn: non-snowflake filter refused")
+        ok(table_models(t) == {"m1"} and knn_stats(t)["guilds"] == {"333": 1, "444": 1}, "knn: model + per-guild stats")
+
     say(f"self-test ok ({checks} checks)")
 
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "embed":
         cmd_embed(sys.argv[2:])
+    elif len(sys.argv) > 1 and sys.argv[1] == "knn":
+        cmd_knn(sys.argv[2:])
     elif len(sys.argv) > 1 and sys.argv[1] == "self-test":
         cmd_self_test()
     else:

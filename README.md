@@ -26,7 +26,8 @@ maw atlas download my server --out --extract --safe-names
 #   a guild NAME works where an id does (every word must appear; several or none → candidates listed, nothing downloaded)
 #   --extract: also unpack each blob → <guild folder>/channels/<channel>-<id>/ (messages.jsonl, attachments/, threads.md)
 #   --safe-names: names a shell takes unquoted — Thai kept; emoji, &, ｜, ∕, spaces → "-"   (--ascii: a-z 0-9 . _ - only)
-maw atlas embed <guild folder|guildId|guild name>... [--lance=DIR] [--room=<channelId>]... [--full]
+maw atlas embed <guild folder|guildId|guild name>... [--lance=DIR [--no-guild-tables]] [--room=<channelId>]... [--full]
+maw atlas knn --lance=DIR [--port=8091] [--url=URL --model=M]
 #   messages → LanceDB for meaning search; see "Search a server by meaning" below
 # download writes rows to the server's own DB: .maw/atlas-route/guilds/<guildId>-<slug>.sqlite (ATLAS_ROUTE_DB overrides)
 maw atlas channel create <guildId> <name> [--type=N] [--parent=<categoryId>]
@@ -99,6 +100,8 @@ maw atlas download my server --out --extract --safe-names
 maw atlas embed my server --lance=~/atlas-all     # by name, id, or folder path
 maw atlas embed my server --lance=~/atlas-all     # again: only new or edited messages are embedded
 maw atlas embed <folder> --room=<channelId> --full        # re-embed one room
+maw atlas embed <folder>... --lance=DIR --no-guild-tables # only DIR is written; download folders stay read-only
+maw atlas knn --lance=DIR                                 # 127.0.0.1:8091 POST /knn {q,k,guild_ids} -> message ids + scores
 ```
 
 - **Text** = the message plus its embeds' title/description/fields, cut at 6000 characters. Messages with no
